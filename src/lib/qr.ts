@@ -84,6 +84,16 @@ export function getQRContent(type: QRType, values: QRFormValues): string {
       lines.push("END:VCARD");
       return lines.join("\r\n");
     }
+    case "Image":
+    case "Video": {
+      try {
+        const url = new URL(values.mediaUrl);
+        if (!["http:", "https:"].includes(url.protocol)) throw new Error();
+        return url.toString();
+      } catch {
+        throw new Error(`Upload a ${type.toLowerCase()} before creating its QR code.`);
+      }
+    }
   }
 }
 

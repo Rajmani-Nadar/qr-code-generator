@@ -6,6 +6,8 @@ export const qrTypes = [
   "WhatsApp",
   "Wi-Fi",
   "vCard",
+  "Image",
+  "Video",
 ] as const;
 
 export type QRType = (typeof qrTypes)[number];
@@ -68,6 +70,9 @@ export type QRFormValues = {
   vcardName: string;
   organization: string;
   website: string;
+  mediaTitle: string;
+  mediaDescription: string;
+  mediaUrl: string;
 };
 
 export const defaultQRSettings: QRSettings = {
@@ -97,4 +102,7 @@ export const defaultQRFormValues: QRFormValues = {
   vcardName: "",
   organization: "",
   website: "",
+  mediaTitle: "",
+  mediaDescription: "",
+  mediaUrl: "",
 };

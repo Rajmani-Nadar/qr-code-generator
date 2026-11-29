@@ -3,6 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -16,6 +17,8 @@ import {
   getQRContent,
 } from "@/lib/qr";
 import QRFrames from "@/components/QRFrames";
+import MediaUploadField from "@/components/MediaUploadField";
+import type { MediaKind } from "@/lib/media";
 import {
   defaultQRFrameSettings,
   defaultQRFormValues,
@@ -35,7 +38,118 @@ const typeDescriptions: Record<QRType, string> = {
   WhatsApp: "Open a WhatsApp chat",
   "Wi-Fi": "Share network access",
   vCard: "Share a contact card",
+  Image: "Share an image",
+  Video: "Share a video",
 };
+
+type UploadSignature = {
+  allowedFormats: string;
+  apiKey: string;
+  cloudName: string;
+  context: string;
+  mediaUrl: string;
+  publicId: string;
+  resourceType: MediaKind;
+  signature: string;
+  timestamp: string;
+};
+
+type UploadedMedia = {
+  kind: MediaKind;
+  mediaUrl: string;
+};
+
+function isUploadSignature(value: unknown): value is UploadSignature {
+  if (!value || typeof value !== "object") return false;
+  const result = value as Record<string, unknown>;
+  return (
+    typeof result.allowedFormats === "string" &&
+    typeof result.apiKey === "string" &&
+    typeof result.cloudName === "string" &&
+    typeof result.context === "string" &&
+    typeof result.mediaUrl === "string" &&
+    typeof result.publicId === "string" &&
+    (result.resourceType === "image" || result.resourceType === "video") &&
+    typeof result.signature === "string" &&
+    typeof result.timestamp === "string"
+  );
+}
+
+async function uploadMedia(
+  kind: MediaKind,
+  file: File,
+  title: string,
+  description: string,
+) {
+  const signatureResponse = await fetch("/api/media/signature", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      kind,
+      fileName: file.name,
+      fileType: file.type,
+      fileSize: file.size,
+      title,
+      description,
+    }),
+  });
+  const signatureResult: unknown = await signatureResponse.json().catch(() => null);
+  if (!signatureResponse.ok) {
+    const message =
+      signatureResult &&
+      typeof signatureResult === "object" &&
+      "error" in signatureResult &&
+      typeof signatureResult.error === "string"
+        ? signatureResult.error
+        : "Couldn't prepare the upload. Please try again.";
+    throw new Error(message);
+  }
+  if (!isUploadSignature(signatureResult)) {
+    throw new Error("The upload service returned an invalid response.");
+  }
+
+  const uploadData = new FormData();
+  uploadData.set("file", file);
+  uploadData.set("api_key", signatureResult.apiKey);
+  uploadData.set("allowed_formats", signatureResult.allowedFormats);
+  uploadData.set("timestamp", signatureResult.timestamp);
+  uploadData.set("signature", signatureResult.signature);
+  uploadData.set("public_id", signatureResult.publicId);
+  uploadData.set("overwrite", "false");
+  if (signatureResult.context) uploadData.set("context", signatureResult.context);
+
+  const uploadResponse = await fetch(
+    `https://api.cloudinary.com/v1_1/${encodeURIComponent(signatureResult.cloudName)}/${kind}/upload`,
+    { method: "POST", body: uploadData },
+  );
+  const uploadResult: unknown = await uploadResponse.json().catch(() => null);
+  if (!uploadResponse.ok) {
+    const message =
+      uploadResult &&
+      typeof uploadResult === "object" &&
+      "error" in uploadResult &&
+      uploadResult.error &&
+      typeof uploadResult.error === "object" &&
+      "message" in uploadResult.error &&
+      typeof uploadResult.error.message === "string"
+        ? uploadResult.error.message
+        : "Cloudinary couldn't upload this file. Please try again.";
+    throw new Error(message);
+  }
+  if (
+    signatureResult.resourceType !== kind ||
+    !uploadResult ||
+    typeof uploadResult !== "object" ||
+    !("public_id" in uploadResult) ||
+    uploadResult.public_id !== signatureResult.publicId ||
+    !("secure_url" in uploadResult) ||
+    typeof uploadResult.secure_url !== "string" ||
+    !uploadResult.secure_url.startsWith("https://")
+  ) {
+    throw new Error("Cloudinary returned an invalid upload response.");
+  }
+  return signatureResult.mediaUrl;
+}
 
 type FieldProps = {
   id: string;
@@ -129,6 +243,8 @@ export default function QRGenerator() {
   const [values, setValues] = useState<QRFormValues>(defaultQRFormValues);
   const [settings, setSettings] = useState<QRSettings>(defaultQRSettings);
   const [frameSettings, setFrameSettings] = useState<QRFrameSettings>(defaultQRFrameSettings);
+  const [mediaFile, setMediaFile] = useState<File | null>(null);
+  const [uploadedMedia, setUploadedMedia] = useState<UploadedMedia | null>(null);
   const [activeContent, setActiveContent] = useState("");
   const [preview, setPreview] = useState("");
   const [error, setError] = useState("");
@@ -154,19 +270,41 @@ export default function QRGenerator() {
     setFrameSettings(nextSettings);
   };
 
-  const handleGenerate = (event: FormEvent<HTMLFormElement>) => {
+  const handleGenerate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError("");
     setActionMessage("");
+    setIsGenerating(true);
     try {
-      const content = getQRContent(type, values);
-      setIsGenerating(true);
+      let mediaUrl = values.mediaUrl;
+      if (type === "Image" || type === "Video") {
+        const kind: MediaKind = type === "Image" ? "image" : "video";
+        if (uploadedMedia?.kind === kind) {
+          mediaUrl = uploadedMedia.mediaUrl;
+        } else {
+          if (!mediaFile) {
+            throw new Error(`Choose a ${kind} file before creating its QR code.`);
+          }
+          setActionMessage("Uploading your media...");
+          mediaUrl = await uploadMedia(
+            kind,
+            mediaFile,
+            values.mediaTitle,
+            values.mediaDescription,
+          );
+          setUploadedMedia({ kind, mediaUrl });
+          setValues((current) => ({ ...current, mediaUrl }));
+        }
+      }
+      const content = getQRContent(type, { ...values, mediaUrl });
+      setActionMessage("");
       setActiveContent(content);
       setGenerationRequest((request) => request + 1);
     } catch (generationError) {
       setPreview("");
       setActiveContent("");
       setIsGenerating(false);
+      setActionMessage("");
       setError(
         generationError instanceof Error
           ? generationError.message
@@ -210,6 +348,8 @@ export default function QRGenerator() {
     setValues(defaultQRFormValues);
     setSettings(defaultQRSettings);
     setFrameSettings(defaultQRFrameSettings);
+    setMediaFile(null);
+    setUploadedMedia(null);
     setActiveContent("");
     setPreview("");
     setError("");
@@ -299,7 +439,24 @@ export default function QRGenerator() {
     event: ChangeEvent<HTMLInputElement>,
   ) => updateSetting(key, event.target.value);
 
+  const changeMediaFile = useCallback((file: File | null) => {
+    generationId.current += 1;
+    setMediaFile(file);
+    setUploadedMedia(null);
+    setValues((current) => ({ ...current, mediaUrl: "" }));
+    setActiveContent("");
+    setPreview("");
+    setError("");
+    setActionMessage("");
+  }, []);
+
+  const changeMediaText = (key: "mediaTitle" | "mediaDescription", value: string) => {
+    setUploadedMedia(null);
+    setValues((current) => ({ ...current, [key]: value, mediaUrl: "" }));
+  };
+
   const renderFields = () => {
+    if (type === "Image" || type === "Video") return null;
     switch (type) {
       case "URL":
       case "Text":
@@ -414,6 +571,14 @@ export default function QRGenerator() {
                 onClick={() => {
                   setType(tab);
                   generationId.current += 1;
+                  setMediaFile(null);
+                  setUploadedMedia(null);
+                  setValues((current) => ({
+                    ...current,
+                    mediaTitle: "",
+                    mediaDescription: "",
+                    mediaUrl: "",
+                  }));
                   setActiveContent("");
                   setPreview("");
                   setIsGenerating(false);
@@ -426,7 +591,21 @@ export default function QRGenerator() {
             ))}
           </div>
 
-          <div className="input-fields">{renderFields()}</div>
+          <div className="input-fields">
+            {type === "Image" || type === "Video" ? (
+              <MediaUploadField
+                kind={type === "Image" ? "image" : "video"}
+                file={mediaFile}
+                title={values.mediaTitle}
+                description={values.mediaDescription}
+                onFileChange={changeMediaFile}
+                onTitleChange={(value) => changeMediaText("mediaTitle", value)}
+                onDescriptionChange={(value) => changeMediaText("mediaDescription", value)}
+              />
+            ) : (
+              renderFields()
+            )}
+          </div>
 
           <div className="section-divider" />
           <div className="settings-heading">
@@ -475,7 +654,11 @@ export default function QRGenerator() {
 
           {error && <p className="error-message" role="alert">{error}</p>}
           <button className="generate-button" type="submit" disabled={isGenerating}>
-            {isGenerating ? "Generating..." : "Generate QR code"}
+            {isGenerating
+              ? uploadedMedia || (type !== "Image" && type !== "Video")
+                ? "Generating..."
+                : "Uploading..."
+              : "Generate QR code"}
             {!isGenerating && <Icon><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></Icon>}
           </button>
         </form>
